@@ -1,7 +1,7 @@
 """
-Aussie Markets – Paper Prediction Market (Streamlit demo)
-A peer-to-peer prediction market for educational / CV purposes.
-No real money. All balances are virtual.
+Aussie Markets – Paper Prediction Market
+Clean multi-user demo for portfolio / educational use.
+No real money.
 """
 
 import streamlit as st
@@ -15,14 +15,16 @@ import time
 
 DB_PATH = Path(__file__).parent / "aussie_markets.db"
 
-# ---------------------------------------------------------------------------
-# Database
-# ---------------------------------------------------------------------------
+# ─── Database ───────────────────────────────────────────────────────────────
 
 def get_conn():
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
 
 
 def init_db():
@@ -39,7 +41,6 @@ def init_db():
             created_at TEXT
         )
     """)
-
     c.execute("""
         CREATE TABLE IF NOT EXISTS markets (
             id TEXT PRIMARY KEY,
@@ -54,7 +55,6 @@ def init_db():
             volume REAL DEFAULT 0
         )
     """)
-
     c.execute("""
         CREATE TABLE IF NOT EXISTS orders (
             id TEXT PRIMARY KEY,
@@ -65,12 +65,9 @@ def init_db():
             quantity REAL NOT NULL,
             filled REAL DEFAULT 0,
             status TEXT DEFAULT 'OPEN',
-            created_at TEXT,
-            FOREIGN KEY (market_id) REFERENCES markets(id),
-            FOREIGN KEY (user_id) REFERENCES users(id)
+            created_at TEXT
         )
     """)
-
     c.execute("""
         CREATE TABLE IF NOT EXISTS trades (
             id TEXT PRIMARY KEY,
@@ -84,7 +81,6 @@ def init_db():
             created_at TEXT
         )
     """)
-
     c.execute("""
         CREATE TABLE IF NOT EXISTS positions (
             user_id TEXT NOT NULL,
@@ -97,28 +93,60 @@ def init_db():
         )
     """)
 
-    # Ensure market-maker bot exists
     bot = c.execute("SELECT id FROM users WHERE username = 'market_maker'").fetchone()
     if not bot:
         bot_id = str(uuid.uuid4())
         c.execute(
             "INSERT INTO users (id, username, password_hash, balance, is_bot, created_at) VALUES (?, ?, ?, ?, 1, ?)",
-            (bot_id, "market_maker", hash_password("bot"), 1_000_000.0, datetime.now(timezone.utc).isoformat())
+            (bot_id, "market_maker", hash_password("bot"), 5_000_000.0,
+             datetime.now(timezone.utc).isoformat())
         )
+    else:
+        bot_id = bot["id"]
+
+    count = c.execute("SELECT COUNT(*) AS n FROM markets").fetchone()["n"]
+    if count == 0:
+        seeds = [
+            ("Will the Sydney Kings win the NBL27 Championship?", "Resolves YES if Sydney Kings are 2026-27 NBL champions.", "Sports", "2027-04-05", 0.28),
+            ("Will Melbourne Storm win the 2027 NRL Premiership?", "Resolves YES if Melbourne Storm win the 2027 NRL Grand Final.", "Sports", "2027-10-05", 0.22),
+            ("Will Australia win the 2027 Cricket World Cup?", "Resolves YES if Australia are champions of the 2027 Men's Cricket World Cup.", "Sports", "2027-11-30", 0.18),
+            ("Will the Australian All Ordinaries finish 2026 above 9,000?", "Resolves YES if All Ords closes >= 9,000 on last trading day of 2026.", "Economics", "2026-12-31", 0.55),
+            ("Will the RBA cut the cash rate at least once in H1 2027?", "Resolves YES if RBA reduces the cash rate at any meeting Jan-Jun 2027.", "Economics", "2027-06-30", 0.62),
+            ("Will Labor win the next Australian federal election?", "Resolves YES if the Australian Labor Party forms government after the next federal election.", "Politics", "2028-05-31", 0.48),
+            ("Will Bitcoin trade above US$150,000 in 2027?", "Resolves YES if BTC/USD prints >= 150,000 on any major exchange before 1 Jan 2028.", "Economics", "2027-12-31", 0.35),
+            ("Will Collingwood win the 2027 AFL Premiership?", "Resolves YES if Collingwood are 2027 AFL premiers.", "Sports", "2027-10-01", 0.12),
+        ]
+        for title, desc, cat, closes, mid in seeds:
+            mid_id = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO markets (id, title, description, category, created_by, created_at, closes_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (mid_id, title, desc, cat, bot_id, datetime.now(timezone.utc).isoformat(), closes)
+            )
+            _seed_mm_quotes(c, bot_id, mid_id, mid_price=mid, spread=0.06, size=100)
 
     conn.commit()
     conn.close()
 
 
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+def _seed_mm_quotes(c, bot_id, market_id, mid_price=0.50, spread=0.06, size=50.0):
+    yes_price = max(0.01, min(0.99, round(mid_price - spread / 2, 2)))
+    no_price = max(0.01, min(0.99, round(mid_price + spread / 2, 2)))
+    now = datetime.now(timezone.utc).isoformat()
+    for side, price in [("YES", yes_price), ("NO", no_price)]:
+        cost = price * size if side == "YES" else (1 - price) * size
+        c.execute("UPDATE users SET balance = balance - ? WHERE id = ?", (cost, bot_id))
+        oid = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO orders (id, market_id, user_id, side, price, quantity, filled, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, 0, 'OPEN', ?)""",
+            (oid, market_id, bot_id, side, price, size, now)
+        )
 
 
-# ---------------------------------------------------------------------------
-# Auth
-# ---------------------------------------------------------------------------
+# ─── Auth ───────────────────────────────────────────────────────────────────
 
-def create_user(username: str, password: str):
+def create_user(username, password):
     conn = get_conn()
     try:
         uid = str(uuid.uuid4())
@@ -134,7 +162,7 @@ def create_user(username: str, password: str):
         conn.close()
 
 
-def authenticate(username: str, password: str):
+def authenticate(username, password):
     conn = get_conn()
     row = conn.execute(
         "SELECT * FROM users WHERE username = ? AND password_hash = ? AND is_bot = 0",
@@ -144,7 +172,7 @@ def authenticate(username: str, password: str):
     return dict(row) if row else None
 
 
-def get_user(user_id: str):
+def get_user(user_id):
     conn = get_conn()
     row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     conn.close()
@@ -158,11 +186,9 @@ def get_bot_id():
     return row["id"] if row else None
 
 
-# ---------------------------------------------------------------------------
-# Markets
-# ---------------------------------------------------------------------------
+# ─── Markets ────────────────────────────────────────────────────────────────
 
-def create_market(title: str, description: str, category: str, created_by: str, closes_at: str):
+def create_market(title, description, category, created_by, closes_at):
     conn = get_conn()
     mid = str(uuid.uuid4())
     conn.execute(
@@ -177,320 +203,281 @@ def create_market(title: str, description: str, category: str, created_by: str, 
 
 def list_markets(include_resolved=False):
     conn = get_conn()
-    if include_resolved:
-        rows = conn.execute("SELECT * FROM markets ORDER BY created_at DESC").fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM markets WHERE resolved = 0 ORDER BY created_at DESC").fetchall()
+    q = "SELECT * FROM markets ORDER BY created_at DESC" if include_resolved else \
+        "SELECT * FROM markets WHERE resolved = 0 ORDER BY created_at DESC"
+    rows = conn.execute(q).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_market(market_id: str):
+def get_market(market_id):
     conn = get_conn()
     row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
     conn.close()
     return dict(row) if row else None
 
 
-def resolve_market(market_id: str, outcome: str):
+def resolve_market(market_id, outcome):
     conn = get_conn()
     market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
     if not market or market["resolved"]:
         conn.close()
         return False, "Market not found or already resolved"
-
     conn.execute("UPDATE markets SET resolved = 1, outcome = ? WHERE id = ?", (outcome, market_id))
-
-    positions = conn.execute("SELECT * FROM positions WHERE market_id = ?", (market_id,)).fetchall()
-    for pos in positions:
+    for pos in conn.execute("SELECT * FROM positions WHERE market_id = ?", (market_id,)).fetchall():
         payout = 0.0
         if outcome == "YES" and pos["yes_qty"] > 0:
-            payout = pos["yes_qty"] * 1.0
+            payout = pos["yes_qty"]
         elif outcome == "NO" and pos["no_qty"] > 0:
-            payout = pos["no_qty"] * 1.0
+            payout = pos["no_qty"]
         if payout > 0:
             conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (payout, pos["user_id"]))
-
-    conn.execute(
-        "UPDATE orders SET status = 'CANCELLED' WHERE market_id = ? AND status = 'OPEN'",
-        (market_id,)
-    )
+    conn.execute("UPDATE orders SET status = 'CANCELLED' WHERE market_id = ? AND status = 'OPEN'", (market_id,))
     conn.commit()
     conn.close()
-    return True, f"Market resolved as {outcome}"
+    return True, f"Resolved as {outcome}"
 
 
-# ---------------------------------------------------------------------------
-# Order book & matching
-# ---------------------------------------------------------------------------
+# ─── Trading ────────────────────────────────────────────────────────────────
 
-def place_order(user_id: str, market_id: str, side: str, price: float, quantity: float, is_bot=False):
-    if price < 0.01 or price > 0.99:
-        return False, "Price must be between 0.01 and 0.99"
-    if quantity <= 0:
-        return False, "Quantity must be positive"
-
+def place_order(user_id, market_id, side, price, quantity):
+    if not (0.01 <= price <= 0.99) or quantity <= 0:
+        return False, "Invalid price or quantity"
     user = get_user(user_id)
     market = get_market(market_id)
-    if not user or not market:
-        return False, "User or market not found"
-    if market["resolved"]:
-        return False, "Market is already resolved"
-
+    if not user or not market or market["resolved"]:
+        return False, "Invalid user or market"
     cost = price * quantity if side == "YES" else (1 - price) * quantity
     if user["balance"] < cost:
         return False, f"Insufficient balance (need ${cost:.2f})"
 
     conn = get_conn()
-    order_id = str(uuid.uuid4())
+    oid = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
-
     conn.execute("UPDATE users SET balance = balance - ? WHERE id = ?", (cost, user_id))
     conn.execute(
         """INSERT INTO orders (id, market_id, user_id, side, price, quantity, filled, status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, 0, 'OPEN', ?)""",
-        (order_id, market_id, user_id, side, price, quantity, now)
+        (oid, market_id, user_id, side, price, quantity, now)
     )
     conn.commit()
     _match_orders(conn, market_id)
     conn.commit()
     conn.close()
-    return True, order_id
+    return True, oid
 
 
-def _match_orders(conn, market_id: str):
+def _match_orders(conn, market_id):
     yes_orders = conn.execute(
         """SELECT * FROM orders WHERE market_id = ? AND side = 'YES' AND status = 'OPEN'
-           ORDER BY price DESC, created_at ASC""",
-        (market_id,)
-    ).fetchall()
-
+           ORDER BY price DESC, created_at ASC""", (market_id,)).fetchall()
     no_orders = conn.execute(
         """SELECT * FROM orders WHERE market_id = ? AND side = 'NO' AND status = 'OPEN'
-           ORDER BY price ASC, created_at ASC""",
-        (market_id,)
-    ).fetchall()
+           ORDER BY price ASC, created_at ASC""", (market_id,)).fetchall()
 
-    for y_order in yes_orders:
-        remaining_y = y_order["quantity"] - y_order["filled"]
-        if remaining_y <= 0:
+    for y in yes_orders:
+        rem_y = y["quantity"] - y["filled"]
+        if rem_y <= 0:
             continue
-
-        for n_order in no_orders:
-            remaining_n = n_order["quantity"] - n_order["filled"]
-            if remaining_n <= 0:
+        for n in no_orders:
+            rem_n = n["quantity"] - n["filled"]
+            if rem_n <= 0:
                 continue
-
-            if y_order["price"] >= n_order["price"]:
-                trade_price = round((y_order["price"] + n_order["price"]) / 2, 4)
-                trade_qty = min(remaining_y, remaining_n)
-
-                trade_id = str(uuid.uuid4())
+            if y["price"] >= n["price"]:
+                px = round((y["price"] + n["price"]) / 2, 4)
+                qty = min(rem_y, rem_n)
+                tid = str(uuid.uuid4())
                 now = datetime.now(timezone.utc).isoformat()
                 conn.execute(
                     """INSERT INTO trades (id, market_id, buy_order_id, sell_order_id, price, quantity,
-                       buyer_id, seller_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (trade_id, market_id, y_order["id"], n_order["id"], trade_price, trade_qty,
-                     y_order["user_id"], n_order["user_id"], now)
+                       buyer_id, seller_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (tid, market_id, y["id"], n["id"], px, qty, y["user_id"], n["user_id"], now)
                 )
-
-                conn.execute("UPDATE orders SET filled = filled + ? WHERE id = ?", (trade_qty, y_order["id"]))
-                conn.execute("UPDATE orders SET filled = filled + ? WHERE id = ?", (trade_qty, n_order["id"]))
-
-                new_filled_y = y_order["filled"] + trade_qty
-                new_filled_n = n_order["filled"] + trade_qty
-                if new_filled_y >= y_order["quantity"]:
-                    conn.execute("UPDATE orders SET status = 'FILLED' WHERE id = ?", (y_order["id"],))
-                if new_filled_n >= n_order["quantity"]:
-                    conn.execute("UPDATE orders SET status = 'FILLED' WHERE id = ?", (n_order["id"],))
-
-                _update_position(conn, y_order["user_id"], market_id, "YES", trade_qty, trade_price)
-                _update_position(conn, n_order["user_id"], market_id, "NO", trade_qty, trade_price)
-
-                conn.execute("UPDATE markets SET volume = volume + ? WHERE id = ?", (trade_qty, market_id))
-
-                remaining_y -= trade_qty
-                if remaining_y <= 0:
+                conn.execute("UPDATE orders SET filled = filled + ? WHERE id = ?", (qty, y["id"]))
+                conn.execute("UPDATE orders SET filled = filled + ? WHERE id = ?", (qty, n["id"]))
+                if y["filled"] + qty >= y["quantity"]:
+                    conn.execute("UPDATE orders SET status = 'FILLED' WHERE id = ?", (y["id"],))
+                if n["filled"] + qty >= n["quantity"]:
+                    conn.execute("UPDATE orders SET status = 'FILLED' WHERE id = ?", (n["id"],))
+                _update_position(conn, y["user_id"], market_id, "YES", qty, px)
+                _update_position(conn, n["user_id"], market_id, "NO", qty, px)
+                conn.execute("UPDATE markets SET volume = volume + ? WHERE id = ?", (qty, market_id))
+                rem_y -= qty
+                if rem_y <= 0:
                     break
 
 
-def _update_position(conn, user_id: str, market_id: str, side: str, qty: float, price: float):
+def _update_position(conn, user_id, market_id, side, qty, price):
     row = conn.execute(
-        "SELECT * FROM positions WHERE user_id = ? AND market_id = ?",
-        (user_id, market_id)
+        "SELECT * FROM positions WHERE user_id = ? AND market_id = ?", (user_id, market_id)
     ).fetchone()
-
     if not row:
-        yes_qty = qty if side == "YES" else 0
-        no_qty = qty if side == "NO" else 0
-        avg_yes = price if side == "YES" else 0
-        avg_no = price if side == "NO" else 0
         conn.execute(
             """INSERT INTO positions (user_id, market_id, yes_qty, no_qty, avg_yes_price, avg_no_price)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (user_id, market_id, yes_qty, no_qty, avg_yes, avg_no)
+               VALUES (?,?,?,?,?,?)""",
+            (user_id, market_id,
+             qty if side == "YES" else 0, qty if side == "NO" else 0,
+             price if side == "YES" else 0, price if side == "NO" else 0)
         )
     else:
         if side == "YES":
-            new_qty = row["yes_qty"] + qty
-            new_avg = ((row["yes_qty"] * row["avg_yes_price"]) + (qty * price)) / new_qty if new_qty > 0 else 0
+            nq = row["yes_qty"] + qty
+            avg = ((row["yes_qty"] * row["avg_yes_price"]) + qty * price) / nq if nq else 0
             conn.execute(
-                "UPDATE positions SET yes_qty = ?, avg_yes_price = ? WHERE user_id = ? AND market_id = ?",
-                (new_qty, new_avg, user_id, market_id)
+                "UPDATE positions SET yes_qty=?, avg_yes_price=? WHERE user_id=? AND market_id=?",
+                (nq, avg, user_id, market_id)
             )
         else:
-            new_qty = row["no_qty"] + qty
-            new_avg = ((row["no_qty"] * row["avg_no_price"]) + (qty * price)) / new_qty if new_qty > 0 else 0
+            nq = row["no_qty"] + qty
+            avg = ((row["no_qty"] * row["avg_no_price"]) + qty * price) / nq if nq else 0
             conn.execute(
-                "UPDATE positions SET no_qty = ?, avg_no_price = ? WHERE user_id = ? AND market_id = ?",
-                (new_qty, new_avg, user_id, market_id)
+                "UPDATE positions SET no_qty=?, avg_no_price=? WHERE user_id=? AND market_id=?",
+                (nq, avg, user_id, market_id)
             )
 
 
-def get_order_book(market_id: str):
+def get_order_book(market_id):
     conn = get_conn()
     yes = conn.execute(
-        """SELECT price, SUM(quantity - filled) as qty FROM orders
-           WHERE market_id = ? AND side = 'YES' AND status = 'OPEN' AND (quantity - filled) > 0
-           GROUP BY price ORDER BY price DESC""",
-        (market_id,)
-    ).fetchall()
+        """SELECT price, SUM(quantity-filled) as qty FROM orders
+           WHERE market_id=? AND side='YES' AND status='OPEN' AND (quantity-filled)>0
+           GROUP BY price ORDER BY price DESC""", (market_id,)).fetchall()
     no = conn.execute(
-        """SELECT price, SUM(quantity - filled) as qty FROM orders
-           WHERE market_id = ? AND side = 'NO' AND status = 'OPEN' AND (quantity - filled) > 0
-           GROUP BY price ORDER BY price ASC""",
-        (market_id,)
-    ).fetchall()
+        """SELECT price, SUM(quantity-filled) as qty FROM orders
+           WHERE market_id=? AND side='NO' AND status='OPEN' AND (quantity-filled)>0
+           GROUP BY price ORDER BY price ASC""", (market_id,)).fetchall()
     conn.close()
     return [dict(r) for r in yes], [dict(r) for r in no]
 
 
-def get_trade_history(market_id: str, limit: int = 50):
+def get_best_prices(market_id):
+    yes_book, no_book = get_order_book(market_id)
+    best_yes = yes_book[0]["price"] if yes_book else None
+    best_no = no_book[0]["price"] if no_book else None
+    mid = None
+    if best_yes is not None and best_no is not None:
+        mid = round((best_yes + best_no) / 2, 3)
+    elif best_yes is not None:
+        mid = best_yes
+    elif best_no is not None:
+        mid = best_no
+    return best_yes, best_no, mid
+
+
+def get_trade_history(market_id, limit=60):
     conn = get_conn()
     rows = conn.execute(
-        """SELECT price, quantity, created_at FROM trades
-           WHERE market_id = ? ORDER BY created_at ASC LIMIT ?""",
+        "SELECT price, quantity, created_at FROM trades WHERE market_id=? ORDER BY created_at ASC LIMIT ?",
         (market_id, limit)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_user_orders(user_id: str, market_id: str = None):
+def get_user_orders(user_id):
     conn = get_conn()
-    if market_id:
-        rows = conn.execute(
-            "SELECT * FROM orders WHERE user_id = ? AND market_id = ? ORDER BY created_at DESC",
-            (user_id, market_id)
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
-            (user_id,)
-        ).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM orders WHERE user_id=? ORDER BY created_at DESC", (user_id,)
+    ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_user_positions(user_id: str):
+def get_user_positions(user_id):
     conn = get_conn()
     rows = conn.execute(
         """SELECT p.*, m.title, m.resolved, m.outcome
-           FROM positions p JOIN markets m ON p.market_id = m.id
-           WHERE p.user_id = ?""",
+           FROM positions p JOIN markets m ON p.market_id = m.id WHERE p.user_id=?""",
         (user_id,)
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def cancel_order(order_id: str, user_id: str):
+def cancel_order(order_id, user_id):
     conn = get_conn()
     order = conn.execute(
-        "SELECT * FROM orders WHERE id = ? AND user_id = ? AND status = 'OPEN'",
-        (order_id, user_id)
+        "SELECT * FROM orders WHERE id=? AND user_id=? AND status='OPEN'", (order_id, user_id)
     ).fetchone()
     if not order:
         conn.close()
-        return False, "Order not found or not open"
-
+        return False, "Order not found"
     remaining = order["quantity"] - order["filled"]
     refund = order["price"] * remaining if order["side"] == "YES" else (1 - order["price"]) * remaining
-
-    conn.execute("UPDATE orders SET status = 'CANCELLED' WHERE id = ?", (order_id,))
-    conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (refund, user_id))
+    conn.execute("UPDATE orders SET status='CANCELLED' WHERE id=?", (order_id,))
+    conn.execute("UPDATE users SET balance = balance + ? WHERE id=?", (refund, user_id))
     conn.commit()
     conn.close()
-    return True, f"Cancelled. ${refund:.2f} refunded."
+    return True, f"${refund:.2f} refunded"
 
 
-# ---------------------------------------------------------------------------
-# Market Maker Bot
-# ---------------------------------------------------------------------------
-
-def run_market_maker(market_id: str, mid_price: float = 0.50, spread: float = 0.04, size: float = 50.0):
-    """
-    Posts two-sided liquidity around a mid price.
-    Cancels previous bot orders first, then posts new YES and NO quotes.
-    """
+def run_market_maker(market_id, mid_price=0.50, spread=0.05, size=80.0):
     bot_id = get_bot_id()
     if not bot_id:
-        return False, "Market maker bot not found"
-
+        return False, "Bot missing"
     conn = get_conn()
-    # Cancel existing open bot orders on this market
-    open_orders = conn.execute(
-        "SELECT id, side, price, quantity, filled FROM orders WHERE market_id = ? AND user_id = ? AND status = 'OPEN'",
+    for o in conn.execute(
+        "SELECT id, side, price, quantity, filled FROM orders WHERE market_id=? AND user_id=? AND status='OPEN'",
         (market_id, bot_id)
-    ).fetchall()
-    for o in open_orders:
-        remaining = o["quantity"] - o["filled"]
-        refund = o["price"] * remaining if o["side"] == "YES" else (1 - o["price"]) * remaining
-        conn.execute("UPDATE orders SET status = 'CANCELLED' WHERE id = ?", (o["id"],))
-        conn.execute("UPDATE users SET balance = balance + ? WHERE id = ?", (refund, bot_id))
+    ).fetchall():
+        rem = o["quantity"] - o["filled"]
+        refund = o["price"] * rem if o["side"] == "YES" else (1 - o["price"]) * rem
+        conn.execute("UPDATE orders SET status='CANCELLED' WHERE id=?", (o["id"],))
+        conn.execute("UPDATE users SET balance = balance + ? WHERE id=?", (refund, bot_id))
     conn.commit()
     conn.close()
-
-    yes_price = max(0.01, min(0.99, round(mid_price - spread / 2, 2)))
-    no_price = max(0.01, min(0.99, round(mid_price + spread / 2, 2)))  # NO priced in YES-equivalent
-
-    ok1, _ = place_order(bot_id, market_id, "YES", yes_price, size, is_bot=True)
-    ok2, _ = place_order(bot_id, market_id, "NO", no_price, size, is_bot=True)
-
-    if ok1 and ok2:
-        return True, f"MM quotes posted: YES @ {yes_price:.2f} / NO @ {no_price:.2f} (size {size:.0f})"
-    return False, "Failed to post one or more quotes"
+    yes_p = max(0.01, min(0.99, round(mid_price - spread / 2, 2)))
+    no_p = max(0.01, min(0.99, round(mid_price + spread / 2, 2)))
+    ok1, _ = place_order(bot_id, market_id, "YES", yes_p, size)
+    ok2, _ = place_order(bot_id, market_id, "NO", no_p, size)
+    return (True, f"MM: YES {yes_p:.2f} / NO {no_p:.2f}") if ok1 and ok2 else (False, "MM failed")
 
 
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
+# ─── UI ─────────────────────────────────────────────────────────────────────
 
-st.set_page_config(
-    page_title="Aussie Markets",
-    page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+st.set_page_config(page_title="Aussie Markets", page_icon="🇦🇺", layout="wide", initial_sidebar_state="collapsed")
 
-# Custom CSS for cleaner look
 st.markdown("""
 <style>
-    .stApp { max-width: 1200px; margin: 0 auto; }
-    div[data-testid="stMetric"] {
-        background: #f8f9fa;
-        border: 1px solid #e9ecef;
-        border-radius: 8px;
-        padding: 12px 16px;
-    }
-    .market-card {
-        border: 1px solid #e0e0e0;
-        border-radius: 10px;
-        padding: 16px;
-        margin-bottom: 12px;
-        background: #ffffff;
-    }
-    h1, h2, h3 { font-weight: 600; }
+  .block-container { padding-top: 1.2rem; padding-bottom: 2rem; max-width: 980px; }
+  /* Header */
+  .am-header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding-bottom: 0.75rem; margin-bottom: 1rem;
+    border-bottom: 1px solid #e5e7eb;
+  }
+  .am-logo { font-size: 1.35rem; font-weight: 700; color: #0f172a; letter-spacing: -0.02em; }
+  .am-sub { font-size: 0.75rem; color: #94a3b8; font-weight: 500; }
+  .am-balance {
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;
+    padding: 8px 14px; font-size: 0.9rem; font-weight: 600; color: #0f172a;
+  }
+  /* Market card */
+  .mkt-card {
+    background: #fff; border: 1px solid #e5e7eb; border-radius: 14px;
+    padding: 18px 20px; margin-bottom: 14px;
+    transition: box-shadow 0.15s;
+  }
+  .mkt-card:hover { box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
+  .mkt-title { font-size: 1.05rem; font-weight: 650; color: #0f172a; line-height: 1.35; margin-bottom: 6px; }
+  .mkt-meta { font-size: 0.78rem; color: #94a3b8; margin-bottom: 12px; }
+  .prob-big {
+    font-size: 2.1rem; font-weight: 700; color: #0f172a;
+    letter-spacing: -0.03em; line-height: 1;
+  }
+  .prob-label { font-size: 0.7rem; color: #94a3b8; font-weight: 500; text-transform: uppercase; letter-spacing: 0.04em; }
+  .btn-yes {
+    background: #10b981 !important; color: white !important; border: none !important;
+    font-weight: 650 !important; border-radius: 10px !important;
+  }
+  .btn-no {
+    background: #ef4444 !important; color: white !important; border: none !important;
+    font-weight: 650 !important; border-radius: 10px !important;
+  }
+  div[data-testid="stMetric"] {
+    background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 14px;
+  }
+  hr { border: none; border-top: 1px solid #f1f5f9; margin: 0.6rem 0; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -498,269 +485,297 @@ init_db()
 
 if "user" not in st.session_state:
     st.session_state.user = None
+if "selected_market" not in st.session_state:
+    st.session_state.selected_market = None
 
 
 def login_page():
-    st.title("🇦🇺 Aussie Markets")
-    st.caption("Paper prediction market · No real money · Demo for educational / CV use")
+    st.markdown("""
+    <div style="text-align:center; padding: 2.5rem 0 1rem;">
+      <div style="font-size:1.8rem; font-weight:700; color:#0f172a;">🇦🇺 Aussie Markets</div>
+      <div style="color:#94a3b8; font-size:0.95rem; margin-top:6px;">Paper prediction market · No real money</div>
+    </div>
+    """, unsafe_allow_html=True)
 
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col2:
+    c1, c2, c3 = st.columns([1, 1.4, 1])
+    with c2:
         tab1, tab2 = st.tabs(["Login", "Register"])
-
         with tab1:
-            with st.form("login_form"):
-                username = st.text_input("Username")
-                password = st.text_input("Password", type="password")
-                submitted = st.form_submit_button("Login", use_container_width=True)
-                if submitted:
-                    user = authenticate(username, password)
+            with st.form("login"):
+                u = st.text_input("Username")
+                p = st.text_input("Password", type="password")
+                if st.form_submit_button("Log in", use_container_width=True):
+                    user = authenticate(u, p)
                     if user:
                         st.session_state.user = user
                         st.rerun()
                     else:
-                        st.error("Invalid username or password")
-
+                        st.error("Invalid credentials")
         with tab2:
-            with st.form("register_form"):
-                new_user = st.text_input("Choose username")
-                new_pass = st.text_input("Choose password", type="password")
-                submitted = st.form_submit_button("Create account", use_container_width=True)
-                if submitted:
-                    if len(new_user) < 3 or len(new_pass) < 4:
-                        st.error("Username ≥ 3 chars, password ≥ 4 chars")
+            with st.form("reg"):
+                u = st.text_input("Username", key="ru")
+                p = st.text_input("Password", type="password", key="rp")
+                if st.form_submit_button("Create account", use_container_width=True):
+                    if len(u) < 3 or len(p) < 4:
+                        st.error("Username ≥ 3, password ≥ 4")
                     else:
-                        ok, msg = create_user(new_user, new_pass)
+                        ok, msg = create_user(u, p)
                         if ok:
-                            st.success("Account created – you start with $10,000 paper balance. Please log in.")
+                            st.success("Account created — $10,000 paper balance. Log in.")
                         else:
                             st.error(msg)
 
-    st.divider()
     st.markdown("""
-    **What is this?**  
-    A simple peer-to-peer prediction market where you trade YES/NO contracts on real-world events.
-    Prices are probabilities (0.01–0.99). Winning contracts pay $1 at resolution.
-    """)
+    <div style="max-width:480px; margin:2rem auto 0; color:#64748b; font-size:0.88rem; text-align:center; line-height:1.55;">
+      Trade YES / NO contracts on real-world events. Prices are probabilities (1¢–99¢).
+      Winning contracts pay $1.00 at resolution. This is a multi-user paper demo.
+    </div>
+    """, unsafe_allow_html=True)
+
+
+def header(user):
+    st.markdown(f"""
+    <div class="am-header">
+      <div>
+        <div class="am-logo">🇦🇺 Aussie Markets</div>
+        <div class="am-sub">PAPER TRADING · DEMO</div>
+      </div>
+      <div class="am-balance">${user['balance']:,.2f}</div>
+    </div>
+    """, unsafe_allow_html=True)
 
 
 def main_app():
     user = get_user(st.session_state.user["id"])
     st.session_state.user = user
+    header(user)
 
-    with st.sidebar:
-        st.markdown(f"### {user['username']}")
-        st.metric("Paper Balance", f"${user['balance']:,.2f}")
-        if st.button("Logout", use_container_width=True):
-            st.session_state.user = None
-            st.rerun()
-        st.divider()
-        page = st.radio(
-            "Navigate",
-            ["Markets", "Create Market", "My Positions", "My Orders", "Admin / Tools"],
-            label_visibility="collapsed"
-        )
+    tabs = st.tabs(["Markets", "Portfolio", "Create", "Admin"])
 
-    if page == "Markets":
-        show_markets()
-    elif page == "Create Market":
-        show_create_market()
-    elif page == "My Positions":
-        show_positions()
-    elif page == "My Orders":
-        show_orders()
-    elif page == "Admin / Tools":
+    with tabs[0]:
+        show_markets_list()
+    with tabs[1]:
+        show_portfolio()
+    with tabs[2]:
+        show_create()
+    with tabs[3]:
         show_admin()
 
+    st.markdown("")
+    if st.button("Log out", key="logout"):
+        st.session_state.user = None
+        st.session_state.selected_market = None
+        st.rerun()
 
-def show_markets():
-    st.header("Open Markets")
-    markets = list_markets(include_resolved=False)
 
+def show_markets_list():
+    markets = list_markets()
     if not markets:
-        st.info("No open markets yet. Create one from the sidebar.")
+        st.info("No open markets yet.")
         return
 
+    # Category filter
+    cats = ["All"] + sorted(set(m["category"] for m in markets))
+    cat = st.radio("Category", cats, horizontal=True, label_visibility="collapsed")
+
     for m in markets:
+        if cat != "All" and m["category"] != cat:
+            continue
+        best_yes, best_no, mid = get_best_prices(m["id"])
+        prob = mid if mid is not None else (best_yes or 0.5)
+
+        # Card layout via columns
         with st.container():
-            st.markdown(f"### {m['title']}")
-            st.caption(f"{m['category']}  ·  Volume: {m['volume']:.0f}  ·  Closes: {m['closes_at'][:10] if m['closes_at'] else '—'}")
-            if m["description"]:
-                st.write(m["description"])
+            col_prob, col_info, col_trade = st.columns([0.9, 2.4, 1.6])
 
-            col_book, col_trade, col_chart = st.columns([1.2, 1.2, 1.4])
+            with col_prob:
+                st.markdown(
+                    f'<div class="prob-label">Chance</div>'
+                    f'<div class="prob-big">{prob:.0%}</div>',
+                    unsafe_allow_html=True
+                )
 
-            with col_book:
-                st.markdown("**Order Book**")
-                yes_book, no_book = get_order_book(m["id"])
-                b1, b2 = st.columns(2)
-                with b1:
-                    st.markdown("YES bids")
-                    if yes_book:
-                        st.dataframe(
-                            pd.DataFrame(yes_book).rename(columns={"price": "Price", "qty": "Qty"}),
-                            hide_index=True, use_container_width=True, height=160
-                        )
-                    else:
-                        st.caption("Empty")
-                with b2:
-                    st.markdown("NO bids")
-                    if no_book:
-                        st.dataframe(
-                            pd.DataFrame(no_book).rename(columns={"price": "Price", "qty": "Qty"}),
-                            hide_index=True, use_container_width=True, height=160
-                        )
-                    else:
-                        st.caption("Empty")
+            with col_info:
+                st.markdown(f'<div class="mkt-title">{m["title"]}</div>', unsafe_allow_html=True)
+                meta = f'{m["category"]} · Vol {m["volume"]:.0f} · Closes {m["closes_at"][:10] if m["closes_at"] else "—"}'
+                st.markdown(f'<div class="mkt-meta">{meta}</div>', unsafe_allow_html=True)
+                if m["description"]:
+                    st.caption(m["description"][:120] + ("…" if len(m["description"]) > 120 else ""))
 
             with col_trade:
-                st.markdown("**Place Order**")
-                side = st.radio("Side", ["YES", "NO"], horizontal=True, key=f"side_{m['id']}")
-                price = st.slider("Price", 0.01, 0.99, 0.50, 0.01, key=f"price_{m['id']}")
-                qty = st.number_input("Quantity", min_value=1.0, value=10.0, step=1.0, key=f"qty_{m['id']}")
-                cost = price * qty if side == "YES" else (1 - price) * qty
-                st.caption(f"Cost: **${cost:.2f}**")
-                if st.button("Submit", key=f"submit_{m['id']}", use_container_width=True):
-                    ok, msg = place_order(st.session_state.user["id"], m["id"], side, price, qty)
-                    if ok:
-                        st.success("Order placed")
-                        time.sleep(0.4)
+                yes_px = best_yes if best_yes is not None else (mid or 0.50)
+                no_px = (1 - best_no) if best_no is not None else (1 - (mid or 0.50))
+                # Display prices as cents-style
+                y1, y2 = st.columns(2)
+                with y1:
+                    if st.button(f"Yes {yes_px*100:.0f}¢", key=f"y_{m['id']}", use_container_width=True):
+                        st.session_state.selected_market = m["id"]
+                        st.session_state.trade_side = "YES"
+                        st.session_state.trade_price = float(yes_px)
                         st.rerun()
-                    else:
-                        st.error(msg)
+                with y2:
+                    if st.button(f"No {no_px*100:.0f}¢", key=f"n_{m['id']}", use_container_width=True):
+                        st.session_state.selected_market = m["id"]
+                        st.session_state.trade_side = "NO"
+                        # store YES-equivalent for NO order
+                        st.session_state.trade_price = float(best_no if best_no is not None else (mid or 0.50))
+                        st.rerun()
 
-            with col_chart:
-                st.markdown("**Price History**")
-                trades = get_trade_history(m["id"], limit=100)
-                if trades:
-                    df = pd.DataFrame(trades)
-                    df["created_at"] = pd.to_datetime(df["created_at"])
-                    chart_df = df.set_index("created_at")[["price"]]
-                    st.line_chart(chart_df, height=200)
-                    last = trades[-1]["price"]
-                    st.caption(f"Last trade: {last:.3f}")
+            st.markdown("<hr>", unsafe_allow_html=True)
+
+    # Trade panel when a market is selected
+    if st.session_state.selected_market:
+        render_trade_panel(st.session_state.selected_market)
+
+
+def render_trade_panel(market_id):
+    m = get_market(market_id)
+    if not m:
+        return
+    best_yes, best_no, mid = get_best_prices(market_id)
+    side = st.session_state.get("trade_side", "YES")
+    default_price = st.session_state.get("trade_price", mid or 0.50)
+
+    st.markdown("---")
+    st.subheader(m["title"])
+
+    c1, c2 = st.columns([1.2, 1])
+    with c1:
+        st.markdown("**Place order**")
+        side = st.radio("Side", ["YES", "NO"], index=0 if side == "YES" else 1, horizontal=True, key="panel_side")
+        price = st.slider("Limit price", 0.01, 0.99, float(default_price), 0.01, key="panel_price")
+        qty = st.number_input("Contracts", min_value=1.0, value=10.0, step=1.0, key="panel_qty")
+        cost = price * qty if side == "YES" else (1 - price) * qty
+        dec = (1 / price) if side == "YES" and price > 0 else (1 / (1 - price) if price < 1 else 0)
+        st.caption(f"Cost **${cost:.2f}** · Implied odds **{dec:.2f}**")
+        b1, b2 = st.columns(2)
+        with b1:
+            if st.button("Submit", type="primary", use_container_width=True):
+                ok, msg = place_order(st.session_state.user["id"], market_id, side, price, qty)
+                if ok:
+                    st.success("Order placed")
+                    time.sleep(0.3)
+                    st.rerun()
                 else:
-                    st.caption("No trades yet — chart appears after the first match.")
+                    st.error(msg)
+        with b2:
+            if st.button("Close", use_container_width=True):
+                st.session_state.selected_market = None
+                st.rerun()
 
-            st.divider()
+    with c2:
+        st.markdown("**Order book**")
+        yes_book, no_book = get_order_book(market_id)
+        ob1, ob2 = st.columns(2)
+        with ob1:
+            st.caption("YES")
+            if yes_book:
+                df = pd.DataFrame(yes_book)
+                df["price"] = df["price"].map(lambda x: f"{x:.2f}")
+                st.dataframe(df.rename(columns={"price": "Px", "qty": "Qty"}), hide_index=True, height=140, use_container_width=True)
+            else:
+                st.caption("—")
+        with ob2:
+            st.caption("NO")
+            if no_book:
+                df = pd.DataFrame(no_book)
+                df["price"] = df["price"].map(lambda x: f"{x:.2f}")
+                st.dataframe(df.rename(columns={"price": "Px", "qty": "Qty"}), hide_index=True, height=140, use_container_width=True)
+            else:
+                st.caption("—")
+
+        trades = get_trade_history(market_id)
+        if trades:
+            st.caption("Price history")
+            df = pd.DataFrame(trades)
+            df["created_at"] = pd.to_datetime(df["created_at"])
+            st.line_chart(df.set_index("created_at")[["price"]], height=120)
 
 
-def show_create_market():
-    st.header("Create Market")
-    with st.form("create_market_form"):
-        title = st.text_input("Market question", placeholder="Will the Melbourne Storm win the 2027 NRL premiership?")
-        description = st.text_area("Description / resolution criteria")
-        category = st.selectbox("Category", ["Sports", "Politics", "Economics", "Other"])
+def show_portfolio():
+    st.subheader("Positions")
+    positions = get_user_positions(st.session_state.user["id"])
+    if positions:
+        rows = [{
+            "Market": p["title"][:50],
+            "YES": round(p["yes_qty"], 1),
+            "Avg YES": f"{p['avg_yes_price']:.2f}" if p["yes_qty"] else "—",
+            "NO": round(p["no_qty"], 1),
+            "Avg NO": f"{p['avg_no_price']:.2f}" if p["no_qty"] else "—",
+            "Status": p["outcome"] or ("Open" if not p["resolved"] else "—"),
+        } for p in positions]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    else:
+        st.caption("No positions yet.")
+
+    st.subheader("Open orders")
+    orders = [o for o in get_user_orders(st.session_state.user["id"]) if o["status"] == "OPEN"]
+    if orders:
+        for o in orders:
+            m = get_market(o["market_id"])
+            title = m["title"][:45] if m else "?"
+            c1, c2 = st.columns([5, 1])
+            with c1:
+                st.write(f"{title} · **{o['side']}** @ {o['price']:.2f} × {o['quantity']:.0f}")
+            with c2:
+                if st.button("Cancel", key=f"c_{o['id']}"):
+                    ok, msg = cancel_order(o["id"], st.session_state.user["id"])
+                    st.success(msg) if ok else st.error(msg)
+                    time.sleep(0.25)
+                    st.rerun()
+    else:
+        st.caption("No open orders.")
+
+
+def show_create():
+    st.subheader("Create market")
+    with st.form("create"):
+        title = st.text_input("Question", placeholder="Will X happen by date Y?")
+        desc = st.text_area("Resolution criteria")
+        cat = st.selectbox("Category", ["Sports", "Politics", "Economics", "Other"])
         closes = st.date_input("Closes on")
-        submitted = st.form_submit_button("Create Market", use_container_width=True)
-        if submitted:
+        if st.form_submit_button("Create", use_container_width=True):
             if not title.strip():
                 st.error("Title required")
             else:
-                create_market(
-                    title.strip(),
-                    description.strip(),
-                    category,
-                    st.session_state.user["id"],
-                    closes.isoformat()
-                )
-                st.success("Market created")
-                time.sleep(0.5)
+                create_market(title.strip(), desc.strip(), cat, st.session_state.user["id"], closes.isoformat())
+                st.success("Created")
+                time.sleep(0.3)
                 st.rerun()
-
-
-def show_positions():
-    st.header("My Positions")
-    positions = get_user_positions(st.session_state.user["id"])
-    if not positions:
-        st.info("No positions yet.")
-        return
-
-    rows = []
-    for p in positions:
-        rows.append({
-            "Market": p["title"],
-            "YES qty": round(p["yes_qty"], 2),
-            "Avg YES": round(p["avg_yes_price"], 3) if p["yes_qty"] else "—",
-            "NO qty": round(p["no_qty"], 2),
-            "Avg NO": round(p["avg_no_price"], 3) if p["no_qty"] else "—",
-            "Resolved": "Yes" if p["resolved"] else "No",
-            "Outcome": p["outcome"] or "—",
-        })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-
-
-def show_orders():
-    st.header("My Orders")
-    orders = get_user_orders(st.session_state.user["id"])
-    if not orders:
-        st.info("No orders yet.")
-        return
-
-    for o in orders:
-        market = get_market(o["market_id"])
-        title = market["title"] if market else o["market_id"][:8]
-        col1, col2, col3 = st.columns([5, 2, 1])
-        with col1:
-            st.write(f"**{title}** · {o['side']} @ {o['price']:.2f} × {o['quantity']:.0f} (filled {o['filled']:.0f})")
-        with col2:
-            st.write(o["status"])
-        with col3:
-            if o["status"] == "OPEN":
-                if st.button("Cancel", key=f"cancel_{o['id']}"):
-                    ok, msg = cancel_order(o["id"], st.session_state.user["id"])
-                    if ok:
-                        st.success(msg)
-                        time.sleep(0.3)
-                        st.rerun()
-                    else:
-                        st.error(msg)
 
 
 def show_admin():
-    st.header("Admin / Tools")
-
-    st.subheader("Resolve Market")
-    st.caption("Anyone can resolve in this demo. In production this would be restricted / oracle-based.")
-    markets = list_markets(include_resolved=False)
+    st.subheader("Resolve market")
+    markets = list_markets()
     if not markets:
-        st.info("No open markets.")
+        st.caption("No open markets.")
     else:
-        options = {f"{m['title']}": m["id"] for m in markets}
-        choice = st.selectbox("Select market", list(options.keys()))
+        opts = {m["title"]: m["id"] for m in markets}
+        choice = st.selectbox("Market", list(opts.keys()))
         outcome = st.radio("Outcome", ["YES", "NO"], horizontal=True)
-        if st.button("Resolve Market", type="primary"):
-            ok, msg = resolve_market(options[choice], outcome)
-            if ok:
-                st.success(msg)
-                time.sleep(0.5)
-                st.rerun()
-            else:
-                st.error(msg)
+        if st.button("Resolve", type="primary"):
+            ok, msg = resolve_market(opts[choice], outcome)
+            st.success(msg) if ok else st.error(msg)
+            time.sleep(0.3)
+            st.rerun()
 
     st.divider()
-    st.subheader("Market Maker Bot")
-    st.caption("Posts two-sided liquidity around a chosen mid-price. Cancels previous bot quotes first.")
+    st.subheader("Market maker")
     if markets:
-        mm_choice = st.selectbox("Market for MM", list(options.keys()), key="mm_select")
-        mid = st.slider("Mid price", 0.05, 0.95, 0.50, 0.01)
-        spread = st.slider("Spread", 0.02, 0.20, 0.04, 0.01)
-        size = st.number_input("Size per side", min_value=5.0, value=50.0, step=5.0)
-        if st.button("Post / Refresh MM Quotes"):
-            ok, msg = run_market_maker(options[mm_choice], mid_price=mid, spread=spread, size=size)
-            if ok:
-                st.success(msg)
-                time.sleep(0.4)
-                st.rerun()
-            else:
-                st.error(msg)
-    else:
-        st.info("Create a market first.")
+        opts = {m["title"]: m["id"] for m in markets}
+        mm = st.selectbox("Market", list(opts.keys()), key="mm")
+        _, _, cur = get_best_prices(opts[mm])
+        mid = st.slider("Mid", 0.05, 0.95, float(cur or 0.5), 0.01)
+        spread = st.slider("Spread", 0.02, 0.15, 0.05, 0.01)
+        size = st.number_input("Size", 10.0, 200.0, 80.0, 10.0)
+        if st.button("Refresh quotes", use_container_width=True):
+            ok, msg = run_market_maker(opts[mm], mid, spread, size)
+            st.success(msg) if ok else st.error(msg)
+            time.sleep(0.3)
+            st.rerun()
 
 
-# ---------------------------------------------------------------------------
-# Entry
-# ---------------------------------------------------------------------------
+# ─── Entry ──────────────────────────────────────────────────────────────────
 
 if st.session_state.user is None:
     login_page()

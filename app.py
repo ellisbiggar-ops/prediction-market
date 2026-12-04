@@ -449,7 +449,8 @@ def seed_demo_markets():
     return True, f"Added {added} demo market(s)" if added else "All demo markets already present"
 
 
-def run_market_maker(market_id, mid_price=0.50, spread=0.05, size=80.0):
+def run_market_maker(market_id, mid_price=0.50, spread=0.05, size=80.0, levels=3, level_gap=0.02):
+    """Post multi-level two-sided liquidity around mid_price."""
     bot_id = get_bot_id()
     if not bot_id:
         return False, "Bot missing"
@@ -464,11 +465,24 @@ def run_market_maker(market_id, mid_price=0.50, spread=0.05, size=80.0):
         conn.execute("UPDATE users SET balance = balance + ? WHERE id=?", (refund, bot_id))
     conn.commit()
     conn.close()
-    yes_p = max(0.01, min(0.99, round(mid_price - spread / 2, 2)))
-    no_p = max(0.01, min(0.99, round(mid_price + spread / 2, 2)))
-    ok1, _ = place_order(bot_id, market_id, "YES", yes_p, size)
-    ok2, _ = place_order(bot_id, market_id, "NO", no_p, size)
-    return (True, f"MM: YES {yes_p:.2f} / NO {no_p:.2f}") if ok1 and ok2 else (False, "MM failed")
+
+    posted = 0
+    # Level 0 = tightest around mid; further levels step away
+    for i in range(max(1, int(levels))):
+        half = spread / 2 + i * level_gap
+        yes_p = max(0.01, min(0.99, round(mid_price - half, 2)))
+        no_p = max(0.01, min(0.99, round(mid_price + half, 2)))
+        # Slightly larger size on outer levels
+        lvl_size = size * (1 + 0.25 * i)
+        ok1, _ = place_order(bot_id, market_id, "YES", yes_p, lvl_size)
+        ok2, _ = place_order(bot_id, market_id, "NO", no_p, lvl_size)
+        if ok1:
+            posted += 1
+        if ok2:
+            posted += 1
+    if posted:
+        return True, f"MM posted {posted} quotes across {levels} level(s) around {mid_price:.2f}"
+    return False, "MM failed"
 
 
 # ─── UI ─────────────────────────────────────────────────────────────────────
@@ -588,15 +602,17 @@ def main_app():
     st.session_state.user = user
     header(user)
 
-    tabs = st.tabs(["Markets", "Portfolio", "Create", "Admin"])
+    tabs = st.tabs(["Markets", "Portfolio", "How it works", "Create", "Admin"])
 
     with tabs[0]:
         show_markets_list()
     with tabs[1]:
         show_portfolio()
     with tabs[2]:
-        show_create()
+        show_how_it_works()
     with tabs[3]:
+        show_create()
+    with tabs[4]:
         show_admin()
 
     st.markdown("")
@@ -766,6 +782,46 @@ def show_portfolio():
         st.caption("No open orders.")
 
 
+
+def show_how_it_works():
+    st.subheader("How this prediction market works")
+    st.markdown("""
+**Binary contracts**  
+Each market is a YES / NO question about a future event.
+
+- **YES** pays **$1.00** if the event happens, **$0** otherwise  
+- **NO** pays **$1.00** if the event does *not* happen, **$0** otherwise  
+
+**Prices are probabilities**  
+A YES price of **$0.65** means the market is implying about a **65%** chance.  
+If you buy YES at $0.65 and it resolves YES, you receive $1.00 → profit $0.35.  
+If it resolves NO, that contract is worth $0 → you lose the $0.65.
+
+**Order book (peer-to-peer)**  
+You place **limit orders** at a price you choose. Orders rest in the book until someone takes the other side.
+
+- Buying YES at price p costs p per contract  
+- Buying NO at YES-equivalent price p costs (1-p) per contract  
+- A match occurs when a YES bid and a NO bid cross (YES price ≥ NO price)  
+- The trade price becomes the latest signal of the market probability  
+
+**Market maker bot**  
+A bot posts two-sided quotes (multiple price levels) so the book is not empty. You can refresh quotes in **Admin**.
+
+**Resolution**  
+When the outcome is known, an admin resolves the market. Winning contracts pay $1.00; open orders are cancelled.
+
+**This is paper trading only**  
+Balances are virtual. No real money, no withdrawal, demo-level security. Built to demonstrate order-book mechanics, position tracking, and event resolution.
+""")
+    with st.expander("Example"):
+        st.markdown("""
+1. Market: “Will Team A win?” mid ≈ 40¢ YES  
+2. You buy 10 YES at 40¢ → cost $4.00  
+3. If Team A wins → you receive $10.00 (profit $6.00)  
+4. If Team A loses → you receive $0 (loss $4.00)  
+""")
+
 def show_create():
     st.subheader("Create market")
     with st.form("create"):
@@ -818,9 +874,10 @@ def show_admin():
         _, _, cur = get_best_prices(opts[mm])
         mid = st.slider("Mid", 0.05, 0.95, float(cur or 0.5), 0.01)
         spread = st.slider("Spread", 0.02, 0.15, 0.05, 0.01)
-        size = st.number_input("Size", 10.0, 200.0, 80.0, 10.0)
+        size = st.number_input("Size (base level)", 10.0, 200.0, 80.0, 10.0)
+        levels = st.slider("Price levels", 1, 5, 3)
         if st.button("Refresh quotes", use_container_width=True):
-            ok, msg = run_market_maker(opts[mm], mid, spread, size)
+            ok, msg = run_market_maker(opts[mm], mid, spread, size, levels=levels)
             st.success(msg) if ok else st.error(msg)
             time.sleep(0.3)
             st.rerun()

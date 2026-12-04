@@ -609,8 +609,13 @@ def main_app():
 def show_markets_list():
     markets = list_markets()
     if not markets:
-        st.info("No open markets yet.")
+        st.info("No open markets yet. Go to Admin → Load demo markets.")
         return
+
+    # If user clicked Yes/No, show trade panel at the TOP so it's obvious
+    if st.session_state.selected_market:
+        render_trade_panel(st.session_state.selected_market)
+        st.markdown("---")
 
     # Category filter
     cats = ["All"] + sorted(set(m["category"] for m in markets))
@@ -661,10 +666,6 @@ def show_markets_list():
 
             st.markdown("<hr>", unsafe_allow_html=True)
 
-    # Trade panel when a market is selected
-    if st.session_state.selected_market:
-        render_trade_panel(st.session_state.selected_market)
-
 
 def render_trade_panel(market_id):
     m = get_market(market_id)
@@ -674,8 +675,8 @@ def render_trade_panel(market_id):
     side = st.session_state.get("trade_side", "YES")
     default_price = st.session_state.get("trade_price", mid or 0.50)
 
-    st.markdown("---")
-    st.subheader(m["title"])
+    st.info(f"Placing order on: **{m['title']}**")
+    st.caption("Adjust side, price and size, then click Submit. Scroll up if you don't see this panel.")
 
     c1, c2 = st.columns([1.2, 1])
     with c1:

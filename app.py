@@ -411,6 +411,44 @@ def cancel_order(order_id, user_id):
     return True, f"${refund:.2f} refunded"
 
 
+
+def seed_demo_markets():
+    """Insert the standard demo markets if they are not already present (by title)."""
+    conn = get_conn()
+    bot_id = get_bot_id()
+    if not bot_id:
+        conn.close()
+        return False, "Market maker bot missing"
+
+    existing = {r["title"] for r in conn.execute("SELECT title FROM markets").fetchall()}
+    seeds = [
+        ("Will the Sydney Kings win the NBL27 Championship?", "Resolves YES if Sydney Kings are 2026-27 NBL champions.", "Sports", "2027-04-05", 0.28),
+        ("Will Melbourne Storm win the 2027 NRL Premiership?", "Resolves YES if Melbourne Storm win the 2027 NRL Grand Final.", "Sports", "2027-10-05", 0.22),
+        ("Will Australia win the 2027 Cricket World Cup?", "Resolves YES if Australia are champions of the 2027 Men's Cricket World Cup.", "Sports", "2027-11-30", 0.18),
+        ("Will the Australian All Ordinaries finish 2026 above 9,000?", "Resolves YES if All Ords closes >= 9,000 on last trading day of 2026.", "Economics", "2026-12-31", 0.55),
+        ("Will the RBA cut the cash rate at least once in H1 2027?", "Resolves YES if RBA reduces the cash rate at any meeting Jan-Jun 2027.", "Economics", "2027-06-30", 0.62),
+        ("Will Labor win the next Australian federal election?", "Resolves YES if the Australian Labor Party forms government after the next federal election.", "Politics", "2028-05-31", 0.48),
+        ("Will Bitcoin trade above US$150,000 in 2027?", "Resolves YES if BTC/USD prints >= 150,000 on any major exchange before 1 Jan 2028.", "Economics", "2027-12-31", 0.35),
+        ("Will Collingwood win the 2027 AFL Premiership?", "Resolves YES if Collingwood are 2027 AFL premiers.", "Sports", "2027-10-01", 0.12),
+    ]
+    added = 0
+    c = conn.cursor()
+    for title, desc, cat, closes, mid in seeds:
+        if title in existing:
+            continue
+        mid_id = str(uuid.uuid4())
+        c.execute(
+            """INSERT INTO markets (id, title, description, category, created_by, created_at, closes_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (mid_id, title, desc, cat, bot_id, datetime.now(timezone.utc).isoformat(), closes)
+        )
+        _seed_mm_quotes(c, bot_id, mid_id, mid_price=mid, spread=0.06, size=100)
+        added += 1
+    conn.commit()
+    conn.close()
+    return True, f"Added {added} demo market(s)" if added else "All demo markets already present"
+
+
 def run_market_maker(market_id, mid_price=0.50, spread=0.05, size=80.0):
     bot_id = get_bot_id()
     if not bot_id:
@@ -745,6 +783,18 @@ def show_create():
 
 
 def show_admin():
+    st.subheader("Demo data")
+    st.caption("Load the standard set of Aussie sports / politics / economics markets with starter liquidity.")
+    if st.button("Load demo markets", use_container_width=True):
+        ok, msg = seed_demo_markets()
+        if ok:
+            st.success(msg)
+            time.sleep(0.4)
+            st.rerun()
+        else:
+            st.error(msg)
+
+    st.divider()
     st.subheader("Resolve market")
     markets = list_markets()
     if not markets:
